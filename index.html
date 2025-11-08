@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>GPU Equations (Desmos-like, WebGL)</title>
+  <style>
+    :root { --bg:#0b1020; --panel:#0f1724; --accent:#6ee7b7; color-scheme:dark }
+    html,body{height:100%;margin:0;font-family:Inter,Segoe UI,Roboto,system-ui,Arial}
+    .app{display:grid;grid-template-columns:420px 1fr;height:100vh;gap:12px;padding:12px;background:linear-gradient(180deg,#051023,#07132a)}
+    .panel{background:var(--panel);border-radius:12px;padding:12px;box-shadow:0 6px 18px rgba(0,0,0,.6);color:#e6eef8}
+    textarea{width:100%;height:320px;background:#071428;border-radius:8px;color:#dbeafe;padding:10px;border:1px solid rgba(255,255,255,.03);resize:vertical}
+    label{font-size:13px;color:#9fb4d6}
+    .row{display:flex;gap:8px;align-items:center;margin-top:8px}
+    input[type=number], input[type=range], select{background:#071428;border:1px solid rgba(255,255,255,.03);color:#dbeafe;padding:6px;border-radius:6px}
+    button{background:var(--accent);border:none;padding:8px 12px;border-radius:8px;cursor:pointer;color:#022; font-weight:600}
+    canvas{width:100%;height:100%;display:block;border-radius:12px}
+    .footer{display:flex;justify-content:space-between;align-items:center;margin-top:10px}
+    .small{font-size:12px;color:#9fb4d6}
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="panel">
+      <h2>GPU Equations — fast WebGL renderer</h2>
+      <label>Type equations (one per line). Examples:
+      <pre style="color:#cfe9ff">y = sin(x)
+x^2 + y^2 = 1
+z = sin(x*y)</pre>
+      </label>
+      <textarea id="equations">y = sin(x)
+x^2 + y^2 = 1
+z = sin(x*y)</textarea>
+
+      <div class="row">
+        <div style="flex:1"><label>View Xmin,Xmax</label>
+          <div style="display:flex;gap:6px;margin-top:6px"><input id="xmin" type="number" value="-6" step="0.1"><input id="xmax" type="number" value="6" step="0.1"></div>
+        </div>
+        <div style="flex:1"><label>View Ymin,Ymax</label>
+          <div style="display:flex;gap:6px;margin-top:6px"><input id="ymin" type="number" value="-6" step="0.1"><input id="ymax" type="number" value="6" step="0.1"></div>
+        </div>
+      </div>
+
+      <div class="row">
+        <div style="flex:1"><label>Contour thickness (for equalities)</label>
+          <input id="thick" type="range" min="0.001" max="0.1" step="0.001" value="0.008">
+        </div>
+        <div style="width:110px;text-align:right"><label>Color map</label><select id="colmap"><option value="hsv">HSV</option><option value="blue">Blue</option><option value="fire">Fire</option></select></div>
+      </div>
+
+      <div class="row" style="margin-top:12px">
+        <button id="run">Run (compile & render)</button>
+        <button id="fit">Fit view to -10..10</button>
+        <div style="flex:1"></div>
+        <div class="small">GPU: WebGL fragment shader per-pixel evaluation</div>
+      </div>
+
+      <div class="footer">
+        <div class="small">Supported: + - * / ^ (pow), sin cos tan asin acos atan exp log sqrt abs</div>
+        <div class="small">Variables: x, y, pi, e</div>
+      </div>
+    </div>
+
+    <div class="panel" id="canvasPanel">
+      <canvas id="glcanvas"></canvas>
+    </div>
+  </div>
+
+<script>
+// ------------------ Utility: simple parser -> GLSL converter ------------------
+// This is a compact expression -> GLSL translator supporting basic arithmetic,
+// power (^), parentheses, functions (sin,cos,tan,asin,acos,atan,exp,log,sqrt,abs)
+// variables x,y, constants pi,e. It's not a complete desmos parser but covers
+// common needs. Multiple equations (with '=') are handled as left and right expressions.
+
+function tokenize(s){
+  const tokens=[]; const re=/\s*([A-Za-z_][A-Za-z0-9_]*|\d*\.\d+|\d+|\^|\+|\-|\*|\/|\(|\)|=|,)/g; let m; while((m=re.exec(s))){ tokens.push(m[1]); } return tokens; }
+
+function parseExpression(tokens){
+  let i=0;
+  function peek(){return tokens[i];}
+  function consume(t){ if(t && tokens[i]!==t) throw new Error('expected '+t+' got '+tokens[i]); i++; }
+  function parsePrimary(){
+    const t = peek();
+    if(t==='('){ consume('('); const e=parseAdd(); consume(')'); return '('+e+')'; }
+    if(/^[0-9]/.test(t)) { i++; return t+(t.indexOf('.')===-1?'.0':''); }
+    if(/^[A-Za-z_]/.test(t)){
+      i++;
+      if(peek()==='('){ // function call
+        const fname = t.toLowerCase(); consume('(');
+        const args=[]; if(peek()!=')'){ args.push(parseAdd()); while(peek()===','){ consume(','); args.push(parseAdd()); } }
+        consume(')');
+        if(args.length===1) return fname+'('+args[0]+')';
+        if(args.length===2 && fname==='pow') return 'pow('+args[0]+','+args[1]+')';
+        // support pow as ^ later
+        return fname+'('+args.join(',')+')';
+      }
+      // variable or constant
+      if(t.toLowerCase()==='pi') return '3.14159265358979323846';
+      if(t.toLowerCase()==='e') return '2.71828182845904523536';
+      return t;
+    }
+    if(t==='-'){ i++; const p=parsePrimary(); return '(-1.0*('+p+'))'; }
+    throw new Error('unexpected token '+t);
+  }
+  function parsePow(){ let left=parsePrimary(); while(peek()==='^'){ consume('^'); const right=parsePrimary(); left = 'pow('+left+','+right+')'; } return left; }
+  function parseMul(){ let left=parsePow(); while(peek()==='*' || peek()=='/'){ const op=peek(); i++; const right=parsePow(); left='('+left+op+right+')'; } return left; }
+  function parseAdd(){ let left=parseMul(); while(peek()=='+' || peek()=='-'){ const op=peek(); i++; const right=parseMul(); left='('+left+op+right+')'; } return left; }
+  const out = parseAdd(); if(i<tokens.length) throw new Error('extra token '+tokens[i]); return out;
+}
+
+function toGLSL(expr){
+  // if contains '=' treat as equality
+  const eqIndex = expr.indexOf('=');
+  if(eqIndex!==-1){ // allow single '=' splitting LHS and RHS
+    const lhs = expr.slice(0,eqIndex);
+    const rhs = expr.slice(eqIndex+1);
+    const tl = tokenize(lhs); const tr = tokenize(rhs);
+    const glL = parseExpression(tl); const glR = parseExpression(tr);
+    return {type:'equality', gl: 'abs('+glL+' - ('+glR+'))' };
+  } else {
+    const t = tokenize(expr);
+    const g = parseExpression(t);
+    return {type:'expr', gl: g};
+  }
+}
+
+// ------------------ WebGL shader builder ------------------
+function makeFragmentShader(equations, colmap){
+  // equations: array of {type:'expr'|'equality', gl: '...' }
+  // We'll assemble GLSL that computes color for each pixel using x,y mapped from uv
+  const funcs = `
+float map_val(float v){ return v; }
+vec3 col_hsv(float h,float s,float v){ float c=v*s; float x=c*(1.0-abs(mod(h*6.0,2.0)-1.0)); float m=v-c; vec3 col; if(h<1.0/6.0) col=vec3(c,x,0.0); else if(h<2.0/6.0) col=vec3(x,c,0.0); else if(h<3.0/6.0) col=vec3(0.0,c,x); else if(h<4.0/6.0) col=vec3(0.0,x,c); else if(h<5.0/6.0) col=vec3(x,0.0,c); else col=vec3(c,0.0,x); return col + vec3(m);
+}
+
+float safe_log(float a){ return log(max(a,1e-12)); }
+float safe_sqrt(float a){ return sqrt(max(a,0.0)); }
+
+// alias pow to ^ usage
+`;
+
+  // build body
+  let body = 'void main(){
+  vec2 uv = (gl_FragCoord.xy / u_resolution.xy);
+  float aspect = u_resolution.x / u_resolution.y;
+  float vx = mix(u_xmin,u_xmax,uv.x);
+  float vy = mix(u_ymin,u_ymax,1.0 - uv.y);
+  float x = vx;
+  float y = vy;
+';
+
+  // compute values for each equation
+  const lines=[];
+  for(let i=0;i<equations.length;i++){
+    const e = equations[i];
+    if(e.type==='expr'){
+      lines.push(`  float val${i} = (${e.gl});`);
+    } else {
+      lines.push(`  float val${i} = (${e.gl});`);
+    }
+  }
+
+  body += lines.join('\n')+'\n';
+
+  // combine into color: equalities drawn as contours, exprs as colormap of value
+  body += '  vec3 color = vec3(0.03,0.06,0.12);\n  float alpha = 1.0;\n';
+  // handle exprs: map first expr to color if present
+  const exprIndices = equations.map((e,i)=> e.type==='expr' ? i : -1).filter(i=>i>=0);
+  const eqIndices = equations.map((e,i)=> e.type==='equality' ? i : -1).filter(i=>i>=0);
+
+  if(exprIndices.length>0){
+    body += `  float v = val${exprIndices[0]};\n`;
+    // color mapping
+    if(colmap==='hsv'){
+      body += '  float h = 0.5 + 0.15*v; float s=0.9; float vv = 0.6 + 0.35*sin(1.0*v); color = col_hsv(mod(h,1.0),s,vv);\n';
+    } else if(colmap==='blue'){
+      body += '  color = vec3(0.0, 0.2+0.4*abs(sin(v)), 0.6+0.4*abs(cos(v)));\n';
+    } else if(colmap==='fire'){
+      body += '  color = vec3(1.0, clamp(v*0.6,0.0,1.0), clamp(v*0.2,0.0,1.0));\n';
+    }
+  }
+
+  // add contours for equalities
+  if(eqIndices.length>0){
+    body += '  float cont = 0.0;\n';
+    for(const i of eqIndices){
+      body += `  cont += smoothstep(u_thresh, 0.0, val${i});\n`;
+    }
+    body += '  cont = clamp(cont,0.0,1.0);\n  color = mix(color, vec3(1.0,1.0,1.0), cont);\n';
+  }
+
+  body += '  gl_FragColor = vec4(color, alpha);\n}';
+
+  const shader = `precision highp float;\nuniform vec2 u_resolution; uniform float u_xmin; uniform float u_xmax; uniform float u_ymin; uniform float u_ymax; uniform float u_thresh;\n`+funcs+`\n`+equations.map((e,i)=>'').join('\n')+'\n'+body;
+  return shader;
+}
+
+// ------------------ WebGL init and compile ------------------
+function createGL(canvas){
+  const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+  if(!gl) throw new Error('WebGL not supported');
+  return gl;
+}
+
+function compileProgram(gl, vsSrc, fsSrc){
+  function compile(type,src){ const s = gl.createShader(type); gl.shaderSource(s,src); gl.compileShader(s); if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)){ throw new Error(gl.getShaderInfoLog(s)); } return s; }
+  const vs = compile(gl.VERTEX_SHADER,vsSrc); const fs = compile(gl.FRAGMENT_SHADER,fsSrc);
+  const prog = gl.createProgram(); gl.attachShader(prog,vs); gl.attachShader(prog,fs); gl.linkProgram(prog);
+  if(!gl.getProgramParameter(prog,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  return prog;
+}
+
+const defaultVS = `attribute vec2 a_pos; void main(){ gl_Position = vec4(a_pos,0.0,1.0); }`;
+
+// ------------------ App UI and wiring ------------------
+const canvas = document.getElementById('glcanvas'); const gl = createGL(canvas);
+let program = null; let attribPos = null; let buf = null; let uniforms = {};
+
+function resizeCanvas(){
+  const dpr = window.devicePixelRatio || 1; canvas.width = Math.floor(canvas.clientWidth * dpr); canvas.height = Math.floor(canvas.clientHeight * dpr);
+  gl.viewport(0,0,canvas.width,canvas.height);
+}
+window.addEventListener('resize', ()=>{ resizeCanvas(); render(); });
+
+function buildAndRun(){
+  const text = document.getElementById('equations').value;
+  const lines = text.split('\n').map(s=>s.trim()).filter(s=>s.length>0);
+  const parsed = [];
+  try{
+    for(const L of lines){ const p = toGLSL(L); parsed.push(p); }
+  }catch(e){ alert('Parse error: '+e.message); return; }
+
+  const colmap = document.getElementById('colmap').value;
+  const fs = makeFragmentShader(parsed,colmap);
+  try{
+    if(program) { gl.deleteProgram(program); program=null; }
+    program = compileProgram(gl, defaultVS, fs);
+  }catch(e){ alert('Shader compile/link error:\n'+e.message); console.error(fs); return; }
+
+  // setup attributes & uniforms
+  attribPos = gl.getAttribLocation(program,'a_pos');
+  if(!buf){ buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW); }
+  uniforms.u_resolution = gl.getUniformLocation(program,'u_resolution');
+  uniforms.u_xmin = gl.getUniformLocation(program,'u_xmin');
+  uniforms.u_xmax = gl.getUniformLocation(program,'u_xmax');
+  uniforms.u_ymin = gl.getUniformLocation(program,'u_ymin');
+  uniforms.u_ymax = gl.getUniformLocation(program,'u_ymax');
+  uniforms.u_thresh = gl.getUniformLocation(program,'u_thresh');
+
+  render();
+}
+
+function render(){
+  if(!program) return;
+  resizeCanvas();
+  gl.useProgram(program);
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.enableVertexAttribArray(attribPos);
+  gl.vertexAttribPointer(attribPos,2,gl.FLOAT,false,0,0);
+  gl.uniform2f(uniforms.u_resolution, canvas.width, canvas.height);
+  gl.uniform1f(uniforms.u_xmin, parseFloat(document.getElementById('xmin').value));
+  gl.uniform1f(uniforms.u_xmax, parseFloat(document.getElementById('xmax').value));
+  gl.uniform1f(uniforms.u_ymin, parseFloat(document.getElementById('ymin').value));
+  gl.uniform1f(uniforms.u_ymax, parseFloat(document.getElementById('ymax').value));
+  gl.uniform1f(uniforms.u_thresh, parseFloat(document.getElementById('thick').value));
+  gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+}
+
+// wire UI
+document.getElementById('run').addEventListener('click', buildAndRun);
+document.getElementById('fit').addEventListener('click', ()=>{ document.getElementById('xmin').value='-10'; document.getElementById('xmax').value='10'; document.getElementById('ymin').value='-10'; document.getElementById('ymax').value='10'; render(); });
+
+// initial run
+setTimeout(()=>{ resizeCanvas(); buildAndRun(); },100);
+
+</script>
+</body>
+</html>
